@@ -36,8 +36,15 @@ function keyOk(given) {
   return crypto.timingSafeEqual(a, b);
 }
 
+// Optional path prefix when the relay shares a domain with another app,
+// e.g. https://example.com/sgia-relay/<google-host>/... (Coolify path routing).
+const BASE = '/' + String(process.env.RELAY_BASE || 'sgia-relay').replace(/^\/+|\/+$/g, '');
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://relay');
+  if (url.pathname === BASE || url.pathname.startsWith(BASE + '/')) {
+    url.pathname = url.pathname.slice(BASE.length) || '/';
+  }
 
   if (url.pathname === '/health') {
     return send(res, 200, { ok: true, configured: KEY.length >= 16 });
