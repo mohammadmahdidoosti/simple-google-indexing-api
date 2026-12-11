@@ -494,6 +494,90 @@ final class SGIA_Admin {
 		return $mysql ? strtotime( $mysql . ' UTC' ) : 0;
 	}
 
+	/** Product filter settings + indexed-after-send by page type. */
+	private static function gate_card( $c ) {
+		$g    = SGIA_API::settings();
+		$last = SGIA_GSC::last();
+		$kind = SGIA_Queue::by_kind();
+		?>
+		<div class="sgia-split sgia-split--wide">
+			<section class="sgia-card">
+				<div class="sgia-card__head">
+					<div>
+						<h2>ایندکس پس از ارسال، به تفکیک نوع صفحه</h2>
+						<p>از آدرس‌هایی که چند روز بعد از ارسال وضعیتشان در سرچ کنسول بررسی شده، چند درصد ایندکس شده‌اند.</p>
+					</div>
+				</div>
+				<?php if ( ! $kind ) : ?>
+					<p class="sgia-help">هنوز آدرسی ارسال نشده است.</p>
+				<?php else : ?>
+					<div class="sgia-table-wrap">
+						<table class="sgia-table">
+							<thead><tr><th>نوع صفحه</th><th>ارسال‌شده</th><th>بررسی‌شده</th><th>ایندکس‌شده</th><th>ایندکس پس از ارسال</th></tr></thead>
+							<tbody>
+							<?php foreach ( $kind as $k ) : ?>
+								<tr>
+									<td><?php echo esc_html( $k['label'] ); ?></td>
+									<td><?php echo esc_html( self::fa( number_format( $k['sent'] ) ) ); ?></td>
+									<td><?php echo esc_html( self::fa( number_format( $k['checked'] ) ) ); ?></td>
+									<td><?php echo esc_html( self::fa( number_format( $k['indexed'] ) ) ); ?></td>
+									<td><strong><?php echo $k['checked'] ? esc_html( self::fa( round( $k['indexed'] * 100 / $k['checked'], 1 ) ) . '٪' ) : '—'; ?></strong></td>
+								</tr>
+							<?php endforeach; ?>
+							</tbody>
+						</table>
+					</div>
+				<?php endif; ?>
+			</section>
+
+			<aside class="sgia-card">
+				<div class="sgia-card__head"><h2>فیلتر کالاها</h2></div>
+				<form id="sgia-q-gate" autocomplete="off">
+					<label class="sgia-switch-row">
+						<span>
+							<strong>فقط کالاهای دیده‌شده یا تازه</strong>
+							<small>کالایی که در ۹۰ روز گذشته در سرچ کنسول نمایش نداشته و اخیراً ویرایش نشده، «نگه‌داشته» می‌شود (حذف نمی‌شود) و سهمیه نمی‌گیرد.</small>
+						</span>
+						<span class="sgia-switch">
+							<input type="checkbox" name="product_gate" value="1" <?php checked( $g['product_gate'], 1 ); ?>>
+							<i></i>
+						</span>
+					</label>
+					<div class="sgia-field-group">
+						<label class="sgia-field-group__label" for="sgia-q-fresh">ویرایش اخیر یعنی</label>
+						<div class="sgia-input-suffix">
+							<input type="number" id="sgia-q-fresh" name="product_fresh" min="0" max="365" value="<?php echo (int) $g['product_fresh']; ?>" dir="ltr">
+							<span>روز اخیر (۰ = فقط نمایش)</span>
+						</div>
+					</div>
+					<dl class="sgia-kv">
+						<div><dt>نگه‌داشته</dt><dd><?php echo esc_html( self::fa( number_format( $c['held'] ) ) ); ?> کالا</dd></div>
+						<div><dt>داده سرچ کنسول</dt><dd>
+							<?php
+							if ( ! empty( $last['ok'] ) ) {
+								echo esc_html( self::ago( (int) $last['time'] ) . ' — ' . self::fa( number_format( (int) $last['pages'] ) ) . ' صفحه با نمایش' );
+							} else {
+								echo 'هنوز خوانده نشده';
+							}
+							?>
+						</dd></div>
+						<?php if ( ! empty( $last['error'] ) ) : ?>
+							<div><dt>خطای آخر</dt><dd><?php echo esc_html( $last['error'] ); ?></dd></div>
+						<?php endif; ?>
+					</dl>
+					<?php if ( $g['product_gate'] && ! SGIA_GSC::synced() ) : ?>
+						<p class="sgia-help">تا داده سرچ کنسول خوانده نشده، کالاها ارسال نمی‌شوند و فقط بقیه صفحه‌ها می‌روند.</p>
+					<?php endif; ?>
+					<div class="sgia-quick">
+						<button type="submit" class="sgia-btn sgia-btn--primary sgia-btn--block"><span data-label>ذخیره فیلتر</span></button>
+						<button type="button" class="sgia-btn sgia-btn--block" data-sgia-q-op="gsc_sync" <?php disabled( ! SGIA_API::has_key() ); ?>><span class="dashicons dashicons-update"></span>خواندن دوباره از سرچ کنسول</button>
+					</div>
+				</form>
+			</aside>
+		</div>
+		<?php
+	}
+
 	private static function tab_queue() {
 		// phpcs:disable WordPress.Security.NonceVerification -- read-only list filters
 		$status = isset( $_GET['qstatus'] ) ? sanitize_key( wp_unslash( $_GET['qstatus'] ) ) : '';
@@ -595,11 +679,8 @@ final class SGIA_Admin {
 					<li>فقط آدرس‌های دامنه <code dir="ltr"><?php echo esc_html( $host ); ?></code> نگه داشته می‌شوند.</li>
 					<li>آدرس‌های تکراری و آدرس‌هایی که قبلاً در صف بوده‌اند دوباره اضافه نمی‌شوند.</li>
 					<?php $g = SGIA_API::settings(); ?>
-					<?php if ( SGIA_Queue::woo_active() && $g['woo_priority'] ) : ?>
-						<li>محصولات تازه و پرفروش زودتر ارسال می‌شوند؛ بقیه به ترتیب فایل.</li>
-					<?php else : ?>
-						<li>ترتیب ارسال، همان ترتیب فایل است.</li>
-					<?php endif; ?>
+					<li>ترتیب ارسال: نوشته‌ها و صفحه‌ها، بعد دسته‌هایی که متنشان عوض شده، بعد بقیه دسته‌ها، و آخر کالاها<?php echo SGIA_Queue::woo_active() && $g['woo_priority'] ? ' (تازه و پرفروش جلوتر)' : ''; ?>.</li>
+					<li>صفحه‌بندی (<code dir="ltr">/page/N/</code>) و آدرس‌های فیلتر (<code dir="ltr">?filter_…</code>) اضافه نمی‌شوند.</li>
 					<?php if ( $g['precheck'] || $g['inspect_before'] || $g['woo_skip_oos'] ) : ?>
 						<li>آدرس‌های ایندکس‌شده، noindex، ریدایرکت، ۴۰۴<?php echo SGIA_Queue::woo_active() && $g['woo_skip_oos'] ? ' و محصولات ناموجود' : ''; ?> پیش از ارسال رد می‌شوند و سهمیه مصرف نمی‌کنند.</li>
 					<?php endif; ?>
@@ -607,6 +688,17 @@ final class SGIA_Admin {
 						<li>کل فهرست همان لحظه به IndexNow (Bing، Yandex) هم ارسال می‌شود.</li>
 					<?php endif; ?>
 				</ul>
+
+				<label class="sgia-switch-row">
+					<span>
+						<strong>جلوی صف</strong>
+						<small>این فهرست قبل از همه ارسال شود؛ آدرس‌هایی که قبلاً ارسال شده‌اند هم دوباره فرستاده می‌شوند.</small>
+					</span>
+					<span class="sgia-switch">
+						<input type="checkbox" id="sgia-q-top" value="1">
+						<i></i>
+					</span>
+				</label>
 
 				<div class="sgia-actions">
 					<button type="button" class="sgia-btn sgia-btn--primary sgia-btn--lg" id="sgia-q-import" disabled><span class="dashicons dashicons-plus-alt2"></span>افزودن به صف</button>
@@ -662,6 +754,8 @@ final class SGIA_Admin {
 			</aside>
 		</div>
 
+		<?php self::gate_card( $c ); ?>
+
 		<section class="sgia-card sgia-log">
 			<div class="sgia-toolbar">
 				<nav class="sgia-segment sgia-segment--sm" aria-label="فیلتر وضعیت">
@@ -669,6 +763,7 @@ final class SGIA_Admin {
 					$filters = [
 						''        => [ 'همه', $c['total'] ],
 						'pending' => [ 'در صف', $c['pending'] ],
+						'held'    => [ 'نگه‌داشته', $c['held'] ],
 						'sent'    => [ 'ارسال‌شده', $c['sent'] ],
 						'indexed' => [ 'ایندکس‌شده', $c['idx_any'] ],
 						'skipped' => [ 'ردشده', $c['skipped'] ],
@@ -715,7 +810,7 @@ final class SGIA_Admin {
 						<thead><tr><th>وضعیت</th><th>آدرس</th><th>ایندکس</th><th>زمان</th><th>پیام</th><th><span class="screen-reader-text">عملیات</span></th></tr></thead>
 						<tbody>
 						<?php
-						$labels = [ 'pending' => [ 'در صف', 'muted' ], 'sent' => [ 'ارسال شد', 'ok' ], 'failed' => [ 'ناموفق', 'fail' ], 'skipped' => [ 'ردشده', 'warn' ] ];
+						$labels = [ 'pending' => [ 'در صف', 'muted' ], 'held' => [ 'نگه‌داشته', 'muted' ], 'sent' => [ 'ارسال شد', 'ok' ], 'failed' => [ 'ناموفق', 'fail' ], 'skipped' => [ 'ردشده', 'warn' ] ];
 						foreach ( $list['rows'] as $r ) :
 							$lb = isset( $labels[ $r->status ] ) ? $labels[ $r->status ] : [ $r->status, 'muted' ];
 							$ts = 'sent' === $r->status ? self::gmt_ts( $r->sent_at ) : self::gmt_ts( $r->added_at );
@@ -873,6 +968,24 @@ final class SGIA_Admin {
 								</label>
 							<?php endforeach; ?>
 						</div>
+					</div>
+
+					<div class="sgia-field-group">
+						<span class="sgia-field-group__label">دسته‌ها (وقتی متن، نام یا نامک عوض شود)</span>
+						<div class="sgia-chips">
+							<?php foreach ( get_taxonomies( [ 'public' => true ], 'objects' ) as $tx ) : ?>
+								<?php
+								if ( in_array( $tx->name, [ 'post_format', 'product_shipping_class', 'product_type', 'product_visibility' ], true ) ) {
+									continue;
+								}
+								?>
+								<label class="sgia-check-chip">
+									<input type="checkbox" name="auto_taxes[]" value="<?php echo esc_attr( $tx->name ); ?>" <?php checked( in_array( $tx->name, $s['auto_taxes'], true ) ); ?>>
+									<span><?php echo esc_html( $tx->labels->name ); ?></span>
+								</label>
+							<?php endforeach; ?>
+						</div>
+						<p class="sgia-help">دسته‌های تغییرکرده فوراً ارسال نمی‌شوند؛ جلوی صف (بعد از نوشته‌ها و صفحه‌ها) قرار می‌گیرند تا ویرایش گروهی صدها دسته سهمیه یک روز را یکجا نسوزاند.</p>
 					</div>
 
 					<div class="sgia-field-group">
@@ -1584,6 +1697,7 @@ final class SGIA_Admin {
 		SGIA_API::update_settings( [
 			'auto'            => $bool( 'auto' ),
 			'types'           => array_values( array_intersect( $types, $allowed ) ),
+			'auto_taxes'      => array_values( array_intersect( isset( $_POST['auto_taxes'] ) ? array_map( 'sanitize_key', (array) wp_unslash( $_POST['auto_taxes'] ) ) : [], get_taxonomies( [ 'public' => true ] ) ) ), // phpcs:ignore
 			'daily_limit'     => isset( $_POST['daily_limit'] ) ? max( 1, absint( $_POST['daily_limit'] ) ) : 200,
 			'gsc_property'    => $text( 'gsc_property' ),
 			'inspect_before'  => $bool( 'inspect_before' ),
@@ -1716,7 +1830,7 @@ final class SGIA_Admin {
 			wp_send_json_success( [ 'ok' => false, 'msg' => 'هیچ آدرسی در فایل پیدا نشد.', 'hint' => 'آدرس‌ها باید کامل و با http:// یا https:// شروع شوند.' ] );
 		}
 
-		$r     = SGIA_Queue::import( $urls );
+		$r     = SGIA_Queue::import( $urls, '', ! empty( $_POST['top'] ) ); // phpcs:ignore WordPress.Security.NonceVerification
 		$parts = [];
 		if ( $r['duplicate'] ) {
 			$parts[] = self::fa( number_format( $r['duplicate'] ) ) . ' تکراری';
@@ -1726,6 +1840,9 @@ final class SGIA_Admin {
 		}
 		if ( $r['invalid'] ) {
 			$parts[] = self::fa( number_format( $r['invalid'] ) ) . ' نامعتبر';
+		}
+		if ( $r['excluded'] ) {
+			$parts[] = self::fa( number_format( $r['excluded'] ) ) . ' صفحه‌بندی یا فیلتر';
 		}
 		$hint = $parts ? 'کنار گذاشته شد: ' . implode( '، ', $parts ) : '';
 		if ( $r['truncated'] ) {
@@ -1738,8 +1855,11 @@ final class SGIA_Admin {
 		$msg = $r['added']
 			? self::fa( number_format( $r['added'] ) ) . ' آدرس به صف اضافه شد.'
 			: ( $r['duplicate'] ? 'همه آدرس‌ها از قبل در صف بودند.' : 'آدرس قابل قبولی برای این سایت پیدا نشد.' );
+		if ( $r['requeued'] ) {
+			$msg .= ' ' . self::fa( number_format( $r['requeued'] ) ) . ' آدرس موجود به جلوی صف رفت.';
+		}
 
-		wp_send_json_success( [ 'ok' => $r['added'] > 0 || $r['duplicate'] > 0, 'added' => $r['added'], 'msg' => $msg, 'hint' => $hint ] );
+		wp_send_json_success( [ 'ok' => $r['added'] > 0 || $r['duplicate'] > 0, 'added' => $r['added'], 'requeued' => $r['requeued'], 'msg' => $msg, 'hint' => $hint ] );
 	}
 
 	public static function ajax_queue_save() {
@@ -1767,6 +1887,27 @@ final class SGIA_Admin {
 		$op = isset( $_POST['op'] ) ? sanitize_key( wp_unslash( $_POST['op'] ) ) : '';
 
 		switch ( $op ) {
+			case 'gate_save':
+				// phpcs:disable WordPress.Security.NonceVerification -- guard_ajax() checked the nonce.
+				SGIA_API::update_settings( [
+					'product_gate'  => empty( $_POST['product_gate'] ) ? 0 : 1,
+					'product_fresh' => isset( $_POST['product_fresh'] ) ? max( 0, min( 365, absint( $_POST['product_fresh'] ) ) ) : 30,
+				] );
+				// phpcs:enable
+				$g   = SGIA_Queue::apply_gate();
+				$msg = 'فیلتر ذخیره شد. ' . self::fa( number_format( $g['held'] ) ) . ' کالا نگه‌داشته شد، ' . self::fa( number_format( $g['released'] ) ) . ' آدرس به صف برگشت.';
+				wp_send_json_success( [ 'ok' => true, 'msg' => $msg, 'reload' => true ] );
+				break;
+			case 'gsc_sync':
+				$r = SGIA_GSC::sync();
+				wp_send_json_success( [ 'ok' => $r['ok'], 'msg' => $r['msg'], 'reload' => true ] );
+				break;
+			case 'track':
+				// Record URLs sent outside the queue (e.g. before tracking existed) so their indexing is checked.
+				$urls = SGIA_Queue::extract_urls( isset( $_POST['text'] ) ? wp_unslash( $_POST['text'] ) : '' ); // phpcs:ignore
+				$n    = SGIA_Queue::track_sent( is_array( $urls ) ? $urls : [], 'manual' );
+				wp_send_json_success( [ 'ok' => true, 'msg' => self::fa( $n ) . ' آدرس به‌عنوان ارسال‌شده ثبت شد.' ] );
+				break;
 			case 'retry':
 				$n   = SGIA_Queue::retry_failed();
 				$msg = self::fa( $n ) . ' آدرس دوباره به صف برگشت.';

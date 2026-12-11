@@ -602,10 +602,12 @@
 			} else {
 				fd.append('text', qText.value);
 			}
+			var top = $('#sgia-q-top');
+			fd.append('top', top && top.checked ? '1' : '0');
 			loading(qImport, true);
 			post('queue_import', fd).then(function (d) {
 				toast(d.msg, d.ok ? 'ok' : 'fail', d.hint);
-				if (d.ok && d.added) {
+				if (d.ok && (d.added || d.requeued)) {
 					reload(2200);
 				} else {
 					loading(qImport, false);
@@ -633,6 +635,21 @@
 				reload(2200);
 			});
 		});
+
+		var gate = $('#sgia-q-gate');
+		if (gate) {
+			gate.addEventListener('submit', function (e) {
+				e.preventDefault();
+				var btn = $('button[type="submit"]', gate);
+				var fd = new FormData(gate);
+				fd.append('op', 'gate_save');
+				loading(btn, true);
+				post('queue_action', fd).then(function (d) {
+					toast(d.msg, d.ok ? 'ok' : 'fail', d.hint);
+					if (d.ok) { reload(1800); } else { loading(btn, false); }
+				});
+			});
+		}
 
 		$$('[data-sgia-q-op]', queue).forEach(function (btn) {
 			btn.addEventListener('click', function () {

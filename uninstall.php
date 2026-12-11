@@ -44,6 +44,7 @@ wp_clear_scheduled_hook( 'sgia_queue_tick' );
 wp_clear_scheduled_hook( 'sgia_indexnow_flush' );
 wp_clear_scheduled_hook( 'sgia_indexnow_bulk_step' );
 wp_clear_scheduled_hook( 'sgia_report_tick' );
+wp_clear_scheduled_hook( 'sgia_gsc_sync' );
 delete_transient( 'sgia_queue_lock' );
 
 global $wpdb;

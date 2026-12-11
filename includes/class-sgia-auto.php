@@ -16,6 +16,60 @@ final class SGIA_Auto {
 		add_action( 'wp_trash_post', [ __CLASS__, 'on_before_trash' ] );
 		add_action( 'before_delete_post', [ __CLASS__, 'on_before_delete' ] );
 		add_action( self::CRON_HOOK, [ __CLASS__, 'cron_send' ], 10, 3 );
+		add_action( 'edit_terms', [ __CLASS__, 'before_term_edit' ], 10, 2 );
+		add_action( 'edited_term', [ __CLASS__, 'on_term_edited' ], 10, 3 );
+		add_action( 'created_term', [ __CLASS__, 'on_term_created' ], 10, 3 );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Categories: text or link changed → front of the queue
+	 * (queued, not sent at once: bulk edits of hundreds of categories must
+	 * not burn the day's quota in a minute)
+	 * ------------------------------------------------------------------ */
+
+	private static $term_before = [];
+
+	private static function tax_on( $taxonomy ) {
+		$s  = SGIA_API::settings();
+		$tx = get_taxonomy( $taxonomy );
+		return $s['auto'] && SGIA_API::has_key() && in_array( $taxonomy, $s['auto_taxes'], true ) && $tx && $tx->public;
+	}
+
+	private static function term_snapshot( $term_id, $taxonomy ) {
+		$t = get_term( (int) $term_id, $taxonomy );
+		if ( ! $t || is_wp_error( $t ) ) {
+			return null;
+		}
+		$link = get_term_link( $t );
+		return [ 'name' => $t->name, 'slug' => $t->slug, 'desc' => $t->description, 'parent' => (int) $t->parent, 'link' => is_wp_error( $link ) ? '' : $link ];
+	}
+
+	public static function before_term_edit( $term_id, $taxonomy ) {
+		if ( self::tax_on( $taxonomy ) ) {
+			self::$term_before[ (int) $term_id ] = self::term_snapshot( $term_id, $taxonomy );
+		}
+	}
+
+	public static function on_term_edited( $term_id, $tt_id, $taxonomy ) {
+		if ( ! self::tax_on( $taxonomy ) ) {
+			return;
+		}
+		$old = isset( self::$term_before[ (int) $term_id ] ) ? self::$term_before[ (int) $term_id ] : null;
+		$new = self::term_snapshot( $term_id, $taxonomy );
+		unset( self::$term_before[ (int) $term_id ] );
+		if ( ! $new || ! $new['link'] || ( $old && $old === $new ) ) {
+			return; // nothing a visitor or Google would see changed
+		}
+		SGIA_Queue::requeue_changed( $new['link'], (int) $term_id, $taxonomy );
+	}
+
+	public static function on_term_created( $term_id, $tt_id, $taxonomy ) {
+		if ( self::tax_on( $taxonomy ) ) {
+			$new = self::term_snapshot( $term_id, $taxonomy );
+			if ( $new && $new['link'] ) {
+				SGIA_Queue::requeue_changed( $new['link'], (int) $term_id, $taxonomy );
+			}
+		}
 	}
 
 	public static function deactivate() {

@@ -25,16 +25,37 @@ final class SGIA_Check {
 	}
 
 	/** Full check according to settings. */
-	public static function run( $url, $post_id = 0 ) {
-		$s = SGIA_API::settings();
+	public static function run( $url, $post_id = 0, $term_id = 0 ) {
+		$s   = SGIA_API::settings();
+		$why = SGIA_API::excluded_reason( $url );
+		if ( $why ) {
+			return self::reject( $why );
+		}
 		if ( ! $s['precheck'] ) {
 			return self::pass();
 		}
-		$r = self::internal( $url, $post_id );
+		$r = $term_id ? self::internal_term( $url, $term_id ) : self::internal( $url, $post_id );
 		if ( ! $r['ok'] || ! $s['precheck_http'] ) {
 			return $r;
 		}
 		return self::http( $url );
+	}
+
+	/** Category / taxonomy page: Rank Math noindex or canonical elsewhere. */
+	public static function internal_term( $url, $term_id ) {
+		$term = get_term( (int) $term_id );
+		if ( ! $term || is_wp_error( $term ) ) {
+			return self::pass();
+		}
+		$rm = get_term_meta( $term->term_id, 'rank_math_robots', true );
+		if ( is_array( $rm ) && in_array( 'noindex', $rm, true ) ) {
+			return self::reject( 'noindex در Rank Math (دسته)' );
+		}
+		$canon = trim( (string) get_term_meta( $term->term_id, 'rank_math_canonical_url', true ) );
+		if ( $canon && ! self::same( $canon, $url ) ) {
+			return self::reject( 'canonical به آدرس دیگری اشاره می‌کند: ' . rawurldecode( $canon ) );
+		}
+		return self::pass();
 	}
 
 	public static function internal( $url, $post_id = 0 ) {
@@ -83,11 +104,16 @@ final class SGIA_Check {
 		$out = [];
 		$web = [];
 		foreach ( $rows as $k => $r ) {
+			$why = SGIA_API::excluded_reason( $r[0] );
+			if ( $why ) {
+				$out[ $k ] = self::reject( $why );
+				continue;
+			}
 			if ( ! $s['precheck'] ) {
 				$out[ $k ] = self::pass();
 				continue;
 			}
-			$i = self::internal( $r[0], (int) $r[1] );
+			$i = ! empty( $r[2] ) ? self::internal_term( $r[0], (int) $r[2] ) : self::internal( $r[0], (int) $r[1] );
 			if ( ! $i['ok'] || ! $s['precheck_http'] ) {
 				$out[ $k ] = $i;
 				continue;

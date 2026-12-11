@@ -49,6 +49,11 @@ final class SGIA_API {
 			// WooCommerce
 			'woo_priority'    => 1,
 			'woo_skip_oos'    => 1,
+			// Product filter: only products Search Console has shown, or recently updated ones
+			'product_gate'    => 1,
+			'product_fresh'   => 30,
+			// Auto: categories / taxonomies whose text or link changed go to the front of the queue
+			'auto_taxes'      => [ 'product_cat' ],
 			// Reports
 			'report_email'    => 0,
 			'report_email_to' => '',
@@ -68,8 +73,10 @@ final class SGIA_API {
 		$s = wp_parse_args( is_array( $s ) ? $s : [], self::defaults() );
 
 		$s['types']       = is_array( $s['types'] ) ? array_values( $s['types'] ) : [];
+		$s['auto_taxes']  = is_array( $s['auto_taxes'] ) ? array_values( $s['auto_taxes'] ) : [];
+		$s['product_fresh'] = max( 0, min( 365, (int) $s['product_fresh'] ) );
 		$s['daily_limit'] = max( 1, (int) $s['daily_limit'] );
-		foreach ( [ 'auto', 'inspect_before', 'precheck', 'precheck_http', 'indexnow', 'indexnow_auto', 'indexnow_queue', 'woo_priority', 'woo_skip_oos', 'report_email', 'report_alerts' ] as $b ) {
+		foreach ( [ 'auto', 'inspect_before', 'precheck', 'precheck_http', 'indexnow', 'indexnow_auto', 'indexnow_queue', 'woo_priority', 'woo_skip_oos', 'product_gate', 'report_email', 'report_alerts' ] as $b ) {
 			$s[ $b ] = empty( $s[ $b ] ) ? 0 : 1;
 		}
 		$s['recheck_days']  = max( 0, min( 30, (int) $s['recheck_days'] ) );
@@ -301,7 +308,30 @@ final class SGIA_API {
 	 * ------------------------------------------------------------------ */
 
 	/** Authenticated call to any Google API this token's scopes cover. */
-	public static function request( $method, $endpoint, $body = null ) {
+	/**
+	 * Pages Google shouldn't get from us: pagination and shop filter / sort URLs.
+	 *
+	 * @return string Persian reason, or '' when the URL is fine.
+	 */
+	public static function excluded_reason( $url ) {
+		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+		if ( preg_match( '~/page/\d+/?$~i', $path ) ) {
+			return 'صفحه‌بندی (/page/N/)';
+		}
+		$q = (string) wp_parse_url( $url, PHP_URL_QUERY );
+		if ( '' !== $q ) {
+			parse_str( $q, $args );
+			foreach ( array_keys( (array) $args ) as $k ) {
+				$k = strtolower( (string) $k );
+				if ( 0 === strpos( $k, 'filter_' ) || 0 === strpos( $k, 'query_type_' ) || in_array( $k, [ 'min_price', 'max_price', 'rating_filter', 'orderby', 'paged', 'product-page' ], true ) ) {
+					return 'آدرس فیلتر یا مرتب‌سازی (?' . $k . ')';
+				}
+			}
+		}
+		return '';
+	}
+
+	public static function request( $method, $endpoint, $body = null, $timeout = 20 ) {
 		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
 			$token = self::access_token( $attempt > 0 );
 			if ( is_wp_error( $token ) ) {
@@ -311,7 +341,7 @@ final class SGIA_API {
 			list( $url, $extra ) = self::via( $endpoint );
 			$args = [
 				'method'  => $method,
-				'timeout' => 20,
+				'timeout' => (int) $timeout,
 				'headers' => array_merge( [
 					'Authorization' => 'Bearer ' . $token,
 					'Content-Type'  => 'application/json',

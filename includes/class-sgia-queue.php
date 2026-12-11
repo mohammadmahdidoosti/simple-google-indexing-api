@@ -13,7 +13,7 @@ final class SGIA_Queue {
 	const TABLE        = 'sgia_queue';
 	// '2' was used by both the gscii-integration branch (source column) and this
 	// version's columns; '3' guarantees dbDelta runs and adds whatever is missing.
-	const DB_VERSION   = '3';
+	const DB_VERSION   = '4';
 	const OPT_DB       = 'sgia_queue_db';
 	const OPT_SETTINGS = 'sgia_queue_settings';
 	const OPT_DAY      = 'sgia_queue_day';
@@ -29,11 +29,54 @@ final class SGIA_Queue {
 	const MAX_IMPORT   = 20000;
 	const MAX_FILE     = 10485760; // 10 MB
 
+	// Priority tiers (higher is sent first). Products use 0 … 1,999,999 (new / best-selling first).
+	const P_TOP          = 2000000000; // imported with «جلوی صف»
+	const P_CONTENT      = 1500000000; // posts, pages, service pages … (anything but products)
+	const P_TERM_CHANGED = 1300000000; // category whose text or link just changed
+	const P_TERM         = 1200000000; // other category / taxonomy pages
+	const P_OTHER        = 1000000000; // home page and unknown URLs
+
 	public static function init() {
 		self::maybe_install();
 		add_filter( 'cron_schedules', [ __CLASS__, 'schedules' ] ); // phpcs:ignore WordPress.WP.CronInterval
 		add_action( self::CRON, [ __CLASS__, 'cron' ] );
 		add_action( 'init', [ __CLASS__, 'ensure_scheduled' ] );
+		add_action( 'sgia_published', [ __CLASS__, 'on_published' ], 10, 5 );
+	}
+
+	/**
+	 * Manual and automatic sends are tracked in the queue table too, so their
+	 * index status is re-checked and they count in the per-type report.
+	 */
+	public static function on_published( $url, $type, $ok, $code, $source ) {
+		if ( $ok && 'URL_UPDATED' === $type && in_array( $source, [ 'manual', 'auto', 'post', 'bulk' ], true ) ) {
+			self::track_sent( [ $url ], $source );
+		}
+	}
+
+	/** Record URLs as sent now (insert or update), with an index re-check scheduled. @return int rows */
+	public static function track_sent( array $urls, $source = 'manual' ) {
+		global $wpdb;
+		self::maybe_install();
+		$t     = self::table();
+		$now   = current_time( 'mysql', true );
+		$days  = SGIA_API::settings()['recheck_days'];
+		$check = $days ? gmdate( 'Y-m-d H:i:s', time() + $days * DAY_IN_SECONDS ) : null;
+		$n     = 0;
+		foreach ( $urls as $u ) {
+			$u = esc_url_raw( trim( (string) $u ) );
+			if ( ! SGIA_API::valid_url( $u ) ) {
+				continue;
+			}
+			$n += (int) $wpdb->query( $wpdb->prepare( // phpcs:ignore
+				"INSERT INTO {$t} (url, url_hash, status, attempts, added_at, sent_at, last_code, last_error, source, enriched, recheck_at, checks)
+				 VALUES (%s, %s, 'sent', 1, %s, %s, 200, '', %s, 0, %s, 0)
+				 ON DUPLICATE KEY UPDATE status = 'sent', sent_at = VALUES(sent_at), last_code = 200, last_error = '',
+				 recheck_at = VALUES(recheck_at), checks = 0, index_state = '', coverage = ''",
+				$u, self::key( $u ), $now, $now, substr( sanitize_key( $source ), 0, 20 ), $check
+			) ) ? 1 : 0;
+		}
+		return $n;
 	}
 
 	public static function schedules( $s ) {
@@ -93,12 +136,26 @@ final class SGIA_Queue {
 			recheck_at datetime NULL DEFAULT NULL,
 			checks smallint(5) unsigned NOT NULL DEFAULT 0,
 			source varchar(20) NOT NULL DEFAULT '',
+			kind varchar(40) NOT NULL DEFAULT '',
+			term_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			gsc_impr int(11) unsigned NOT NULL DEFAULT 0,
 			PRIMARY KEY  (id),
 			UNIQUE KEY url_hash (url_hash),
 			KEY status (status),
 			KEY pick (status, enriched, priority),
-			KEY recheck_at (recheck_at)
+			KEY recheck_at (recheck_at),
+			KEY kind (kind)
 		) {$charset};" );
+
+		$from = (string) get_option( self::OPT_DB );
+		if ( $from && version_compare( $from, '4', '<' ) ) {
+			// v4: page kind for the per-type report and priority tiers.
+			// Posts are classified in one query; the rest (categories, home…) by enrich() in the cron.
+			$wpdb->query( "UPDATE {$t} q JOIN {$wpdb->posts} p ON p.ID = q.post_id SET q.kind = p.post_type WHERE q.post_id > 0 AND q.kind = ''" ); // phpcs:ignore
+			$wpdb->query( "UPDATE {$t} SET enriched = 0 WHERE post_id = 0" ); // phpcs:ignore
+			// Non-product pending rows jump ahead of products.
+			$wpdb->query( "UPDATE {$t} SET priority = " . self::P_CONTENT . " WHERE status = 'pending' AND post_id > 0 AND kind <> '' AND kind <> 'product'" ); // phpcs:ignore
+		}
 
 		update_option( self::OPT_DB, self::DB_VERSION, false );
 	}
@@ -245,12 +302,16 @@ final class SGIA_Queue {
 	 * @param string[] $urls
 	 * @return array{added:int,duplicate:int,foreign:int,invalid:int,foreign_host:string,truncated:bool}
 	 */
-	public static function import( array $urls, $source = '' ) {
+	/**
+	 * @param bool $top Put these URLs at the front of the queue. URLs already in the
+	 *                  queue (even sent or skipped ones) go back to pending, first in line.
+	 */
+	public static function import( array $urls, $source = '', $top = false ) {
 		global $wpdb;
 		self::maybe_install();
 		$source = substr( sanitize_key( (string) $source ), 0, 20 );
 
-		$out   = [ 'added' => 0, 'duplicate' => 0, 'foreign' => 0, 'invalid' => 0, 'foreign_host' => '', 'truncated' => false ];
+		$out   = [ 'added' => 0, 'duplicate' => 0, 'foreign' => 0, 'invalid' => 0, 'excluded' => 0, 'requeued' => 0, 'foreign_host' => '', 'truncated' => false ];
 		$hosts = self::allowed_hosts();
 		$fresh = [];
 
@@ -273,6 +334,10 @@ final class SGIA_Queue {
 				}
 				continue;
 			}
+			if ( SGIA_API::excluded_reason( $u ) ) {
+				$out['excluded']++;
+				continue;
+			}
 			$k = self::key( $u );
 			if ( isset( $fresh[ $k ] ) ) {
 				$out['duplicate']++;
@@ -291,6 +356,10 @@ final class SGIA_Queue {
 					$out['duplicate']++;
 				}
 			}
+			if ( $top && $existing ) {
+				$in2 = implode( ',', array_fill( 0, count( $existing ), '%s' ) );
+				$out['requeued'] += (int) $wpdb->query( $wpdb->prepare( "UPDATE {$t} SET status = 'pending', priority = %d, attempts = 0, last_error = '', last_code = 0 WHERE url_hash IN ({$in2})", array_merge( [ self::P_TOP ], $existing ) ) ); // phpcs:ignore
+			}
 		}
 
 		$now = current_time( 'mysql', true );
@@ -298,11 +367,11 @@ final class SGIA_Queue {
 			$rows = [];
 			$args = [];
 			foreach ( $chunk as $hash => $url ) {
-				$rows[] = "(%s, %s, 'pending', 0, %s, 0, '', %s)";
-				array_push( $args, $url, $hash, $now, $source );
+				$rows[] = "(%s, %s, 'pending', 0, %s, 0, '', %s, %d)";
+				array_push( $args, $url, $hash, $now, $source, $top ? self::P_TOP : 0 );
 			}
 			// IGNORE: a URL inserted meanwhile (e.g. by another plugin) must not drop the whole chunk.
-			$sql = "INSERT IGNORE INTO {$t} (url, url_hash, status, attempts, added_at, last_code, last_error, source) VALUES " . implode( ',', $rows );
+			$sql = "INSERT IGNORE INTO {$t} (url, url_hash, status, attempts, added_at, last_code, last_error, source, priority) VALUES " . implode( ',', $rows );
 			$ok  = $wpdb->query( $wpdb->prepare( $sql, $args ) ); // phpcs:ignore
 			if ( false !== $ok ) {
 				$out['added']     += (int) $ok;
@@ -333,8 +402,66 @@ final class SGIA_Queue {
 	}
 
 	/**
-	 * Priority (higher first): products published in the last 30 days, then by
-	 * total sales; everything else keeps file order.
+	 * What a URL is: [ post_id, kind, term_id ]. kind = post type ('product', 'post',
+	 * 'page', a service type …), 'tax:<taxonomy>' for category pages, 'home' or 'other'.
+	 */
+	public static function classify( $url ) {
+		$post_id = (int) url_to_postid( $url );
+		if ( $post_id && get_post( $post_id ) ) {
+			return [ $post_id, (string) get_post_type( $post_id ), 0 ];
+		}
+		$path = trim( rawurldecode( (string) wp_parse_url( $url, PHP_URL_PATH ) ), '/' );
+		$home = trim( rawurldecode( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ) ), '/' );
+		if ( '' !== $home && 0 === strpos( $path, $home ) ) {
+			$path = trim( substr( $path, strlen( $home ) ), '/' );
+		}
+		if ( '' === $path ) {
+			return [ 0, 'home', 0 ];
+		}
+		$term = self::term_for_path( $path );
+		if ( $term ) {
+			return [ 0, 'tax:' . $term->taxonomy, (int) $term->term_id ];
+		}
+		return [ 0, 'other', 0 ];
+	}
+
+	/** Term archive behind a decoded path like «product-category/parent/child». */
+	public static function term_for_path( $path ) {
+		$parts = array_values( array_filter( explode( '/', $path ), 'strlen' ) );
+		if ( count( $parts ) < 2 ) {
+			return null;
+		}
+		foreach ( get_taxonomies( [ 'public' => true ], 'objects' ) as $tax ) {
+			$base = ( ! empty( $tax->rewrite['slug'] ) ) ? trim( $tax->rewrite['slug'], '/' ) : '';
+			if ( '' === $base ) {
+				continue;
+			}
+			$bp = explode( '/', $base );
+			if ( array_slice( $parts, 0, count( $bp ) ) !== $bp || count( $parts ) <= count( $bp ) ) {
+				continue;
+			}
+			$term = get_term_by( 'slug', end( $parts ), $tax->name );
+			if ( $term && ! is_wp_error( $term ) ) {
+				return $term;
+			}
+		}
+		return null;
+	}
+
+	/** Base priority for a kind (products are handled separately). */
+	public static function kind_priority( $kind ) {
+		if ( 0 === strpos( $kind, 'tax:' ) ) {
+			return self::P_TERM;
+		}
+		if ( 'home' === $kind || 'other' === $kind || '' === $kind ) {
+			return self::P_OTHER;
+		}
+		return self::P_CONTENT;
+	}
+
+	/**
+	 * Classify new rows, set priorities and skip what shouldn't be sent:
+	 * content first, then categories, then products (new / best-selling first).
 	 */
 	public static function enrich( $limit = 300, $budget = 5 ) {
 		global $wpdb;
@@ -342,34 +469,175 @@ final class SGIA_Queue {
 		$s     = SGIA_API::settings();
 		$woo   = self::woo_active();
 		$start = microtime( true );
-		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, url FROM {$t} WHERE enriched = 0 ORDER BY id ASC LIMIT %d", $limit ) ); // phpcs:ignore
+		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, status, priority FROM {$t} WHERE enriched = 0 ORDER BY id ASC LIMIT %d", $limit ) ); // phpcs:ignore
 		$done  = 0;
+		$gate  = self::gate_ready();
 
 		foreach ( (array) $rows as $r ) {
 			if ( microtime( true ) - $start > $budget ) {
 				break;
 			}
-			$post_id  = (int) url_to_postid( $r->url );
-			$priority = 0;
-			$data     = [ 'enriched' => 1, 'post_id' => $post_id ];
+			list( $post_id, $kind, $term_id ) = self::classify( $r->url );
+			$wpdb->update( $t, [ 'enriched' => 1, 'post_id' => $post_id, 'kind' => substr( $kind, 0, 40 ), 'term_id' => $term_id ], [ 'id' => $r->id ] );
+			$done++;
+			if ( 'pending' !== $r->status ) {
+				continue;
+			}
 
-			if ( $woo && $post_id && 'product' === get_post_type( $post_id ) ) {
-				if ( $s['woo_priority'] ) {
+			$data = [];
+			$why  = SGIA_API::excluded_reason( $r->url );
+			if ( $why ) {
+				$data = [ 'status' => 'skipped', 'last_error' => $why ];
+				SGIA_Stats::bump( 'skipped' );
+			} elseif ( 'product' === $kind ) {
+				$priority = 0;
+				if ( $woo && $s['woo_priority'] ) {
 					$new      = ( time() - (int) get_post_time( 'U', true, $post_id ) ) < 30 * DAY_IN_SECONDS;
 					$priority = ( $new ? 1000000 : 0 ) + min( 999999, (int) get_post_meta( $post_id, 'total_sales', true ) );
 				}
-				if ( $s['woo_skip_oos'] && 'outofstock' === get_post_meta( $post_id, '_stock_status', true ) ) {
+				$data['priority'] = max( $priority, (int) $r->priority >= self::P_TOP ? (int) $r->priority : 0 );
+				if ( $woo && $s['woo_skip_oos'] && 'outofstock' === get_post_meta( $post_id, '_stock_status', true ) ) {
 					$data['status']     = 'skipped';
 					$data['last_error'] = 'محصول ناموجود';
 					SGIA_Stats::bump( 'skipped' );
+				} elseif ( $gate && (int) $r->priority < self::P_TOP && ! self::product_wanted( $r->id, $post_id ) ) {
+					$data['status']     = 'held';
+					$data['last_error'] = self::held_reason();
 				}
+			} else {
+				$data['priority'] = max( (int) $r->priority, self::kind_priority( $kind ) );
 			}
-			$data['priority'] = $priority;
 			$wpdb->update( $t, $data, [ 'id' => $r->id, 'status' => 'pending' ] );
-			$wpdb->update( $t, [ 'enriched' => 1, 'post_id' => $post_id ], [ 'id' => $r->id ] );
-			$done++;
 		}
 		return $done;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Product filter: spend quota only on products Google already shows
+	 * ------------------------------------------------------------------ */
+
+	/** The filter works only once Search Console impressions have been loaded. */
+	public static function gate_ready() {
+		return SGIA_API::settings()['product_gate'] && SGIA_GSC::synced();
+	}
+
+	public static function held_reason() {
+		$d = SGIA_API::settings()['product_fresh'];
+		return 'کالا بدون نمایش در سرچ کنسول (۹۰ روز)' . ( $d ? ' و بدون ویرایش در ' . $d . ' روز اخیر' : '' );
+	}
+
+	private static function product_wanted( $id, $post_id ) {
+		global $wpdb;
+		$impr = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT gsc_impr FROM ' . self::table() . ' WHERE id = %d', $id ) ); // phpcs:ignore
+		if ( $impr > 0 ) {
+			return true;
+		}
+		$days = SGIA_API::settings()['product_fresh'];
+		return $days && $post_id && ( time() - (int) get_post_modified_time( 'U', true, $post_id ) ) < $days * DAY_IN_SECONDS;
+	}
+
+	/**
+	 * Re-apply the product filter to the whole queue (after an impressions sync or a
+	 * settings change). Never deletes anything: held rows come back when wanted again.
+	 *
+	 * @return array{held:int,released:int}
+	 */
+	public static function apply_gate() {
+		global $wpdb;
+		$t    = self::table();
+		$s    = SGIA_API::settings();
+		$out  = [ 'held' => 0, 'released' => 0 ];
+		$days = $s['product_fresh'];
+
+		if ( ! self::gate_ready() ) {
+			$out['released'] = (int) $wpdb->query( "UPDATE {$t} SET status = 'pending', last_error = '' WHERE status = 'held'" ); // phpcs:ignore
+			return $out;
+		}
+		$cut  = gmdate( 'Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS );
+		$want = $days
+			? $wpdb->prepare( '(q.gsc_impr > 0 OR q.priority >= %d OR p.post_modified_gmt >= %s)', self::P_TOP, $cut )
+			: $wpdb->prepare( '(q.gsc_impr > 0 OR q.priority >= %d)', self::P_TOP );
+
+		$out['released'] = (int) $wpdb->query( "UPDATE {$t} q LEFT JOIN {$wpdb->posts} p ON p.ID = q.post_id SET q.status = 'pending', q.last_error = '' WHERE q.status = 'held' AND {$want}" ); // phpcs:ignore
+		$out['held']     = (int) $wpdb->query( $wpdb->prepare( "UPDATE {$t} q LEFT JOIN {$wpdb->posts} p ON p.ID = q.post_id SET q.status = 'held', q.last_error = %s WHERE q.status = 'pending' AND q.enriched = 1 AND q.kind = 'product' AND NOT {$want}", self::held_reason() ) ); // phpcs:ignore
+		return $out;
+	}
+
+	/** Store Search Console impressions (url => impressions) on the matching rows. @return int rows matched */
+	public static function store_impressions( array $impr ) {
+		global $wpdb;
+		$t = self::table();
+		$wpdb->query( "UPDATE {$t} SET gsc_impr = 0 WHERE gsc_impr > 0" ); // phpcs:ignore
+		$by = [];
+		foreach ( $impr as $url => $n ) {
+			$k        = self::key( (string) $url );
+			$by[ $k ] = ( isset( $by[ $k ] ) ? $by[ $k ] : 0 ) + (int) $n;
+		}
+		$matched = 0;
+		foreach ( array_chunk( $by, 500, true ) as $chunk ) {
+			$case = '';
+			$args = [];
+			foreach ( $chunk as $h => $n ) {
+				$case  .= ' WHEN %s THEN %d';
+				$args[] = $h;
+				$args[] = min( 4000000000, $n );
+			}
+			$in       = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
+			$args     = array_merge( $args, array_keys( $chunk ) );
+			$matched += (int) $wpdb->query( $wpdb->prepare( "UPDATE {$t} SET gsc_impr = CASE url_hash{$case} END WHERE url_hash IN ({$in})", $args ) ); // phpcs:ignore
+		}
+		return $matched;
+	}
+
+	/**
+	 * A category's text or link changed: (re)queue it right behind new content.
+	 */
+	public static function requeue_changed( $url, $term_id, $taxonomy ) {
+		global $wpdb;
+		self::maybe_install();
+		if ( SGIA_API::excluded_reason( $url ) ) {
+			return;
+		}
+		$t = self::table();
+		$wpdb->query( $wpdb->prepare( // phpcs:ignore
+			"INSERT INTO {$t} (url, url_hash, status, attempts, added_at, last_code, last_error, source, priority, enriched, kind, term_id)
+			 VALUES (%s, %s, 'pending', 0, %s, 0, '', 'term', %d, 1, %s, %d)
+			 ON DUPLICATE KEY UPDATE status = 'pending', attempts = 0, last_error = '', last_code = 0, enriched = 1,
+			 priority = GREATEST(priority, VALUES(priority)), kind = VALUES(kind), term_id = VALUES(term_id)",
+			$url, self::key( $url ), current_time( 'mysql', true ), self::P_TERM_CHANGED, substr( 'tax:' . $taxonomy, 0, 40 ), (int) $term_id
+		) );
+	}
+
+	/**
+	 * Indexed-after-send by page kind: [ kind => [ label, sent, checked, indexed ] ].
+	 */
+	public static function by_kind() {
+		global $wpdb;
+		$t    = self::table();
+		$rows = $wpdb->get_results( "SELECT kind, COUNT(*) AS sent, SUM(checks > 0) AS checked, SUM(checks > 0 AND index_state = 'indexed') AS indexed FROM {$t} WHERE status = 'sent' GROUP BY kind ORDER BY sent DESC" ); // phpcs:ignore
+		$out  = [];
+		foreach ( (array) $rows as $r ) {
+			$out[ $r->kind ] = [
+				'label'   => self::kind_label( $r->kind ),
+				'sent'    => (int) $r->sent,
+				'checked' => (int) $r->checked,
+				'indexed' => (int) $r->indexed,
+			];
+		}
+		return $out;
+	}
+
+	public static function kind_label( $kind ) {
+		if ( 0 === strpos( $kind, 'tax:' ) ) {
+			$tx = get_taxonomy( substr( $kind, 4 ) );
+			return 'product_cat' === substr( $kind, 4 ) ? 'دسته کالا' : ( $tx ? $tx->labels->name : $kind );
+		}
+		$map = [ 'product' => 'کالا', 'post' => 'نوشته', 'page' => 'برگه', 'home' => 'صفحه اصلی', 'other' => 'سایر', '' => 'نامشخص (در حال دسته‌بندی)' ];
+		if ( isset( $map[ $kind ] ) ) {
+			return $map[ $kind ];
+		}
+		$pt = get_post_type_object( $kind );
+		return $pt ? $pt->labels->name : $kind;
 	}
 
 	/* ------------------------------------------------------------------ *
@@ -484,7 +752,9 @@ final class SGIA_Queue {
 			$note = 'سهمیه امروز صف تمام شده؛ ادامه بعد از ریست سهمیه گوگل.';
 		} else {
 			$allowed = min( $allowed, self::BATCH );
-			$rows    = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, attempts, post_id FROM {$t} WHERE status = 'pending' AND enriched = 1 ORDER BY priority DESC, id ASC LIMIT %d", $allowed ) ); // phpcs:ignore
+			// Product filter on but impressions not loaded yet: don't spend quota on products meanwhile.
+			$wait    = ( $g['product_gate'] && ! SGIA_GSC::synced() ) ? " AND kind <> 'product'" : '';
+			$rows    = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, attempts, post_id, term_id FROM {$t} WHERE status = 'pending' AND enriched = 1{$wait} ORDER BY priority DESC, id ASC LIMIT %d", $allowed ) ); // phpcs:ignore
 
 			// Parallel hosts handle the whole batch at once. Without curl_multi every request
 			// waits for the previous one, so go one URL at a time and stop when time runs short.
@@ -502,7 +772,7 @@ final class SGIA_Queue {
 				if ( $cand ) {
 					$in = [];
 					foreach ( $cand as $id => $r ) {
-						$in[ $id ] = [ $r->url, (int) $r->post_id ];
+						$in[ $id ] = [ $r->url, (int) $r->post_id, (int) $r->term_id ];
 					}
 					foreach ( SGIA_Check::run_many( $in ) as $id => $chk ) {
 						if ( ! $chk['ok'] ) {
@@ -771,13 +1041,13 @@ final class SGIA_Queue {
 		global $wpdb;
 		self::maybe_install();
 		$t   = self::table();
-		$out = [ 'pending' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0 ];
+		$out = [ 'pending' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0, 'held' => 0 ];
 		foreach ( (array) $wpdb->get_results( "SELECT status, COUNT(*) AS n FROM {$t} GROUP BY status" ) as $r ) { // phpcs:ignore
 			if ( isset( $out[ $r->status ] ) ) {
 				$out[ $r->status ] = (int) $r->n;
 			}
 		}
-		$out['total']   = $out['pending'] + $out['sent'] + $out['failed'] + $out['skipped'];
+		$out['total']   = $out['pending'] + $out['sent'] + $out['failed'] + $out['skipped'] + $out['held'];
 		// Sent URLs whose index status was checked afterwards, and how many are indexed.
 		$out['checked'] = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$t} WHERE status = 'sent' AND checks > 0" ); // phpcs:ignore
 		$out['indexed'] = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$t} WHERE status = 'sent' AND checks > 0 AND index_state = 'indexed'" ); // phpcs:ignore
@@ -793,7 +1063,7 @@ final class SGIA_Queue {
 		$where = '1=1';
 		$args  = [];
 
-		if ( in_array( $status, [ 'pending', 'sent', 'failed', 'skipped' ], true ) ) {
+		if ( in_array( $status, [ 'pending', 'sent', 'failed', 'skipped', 'held' ], true ) ) {
 			$where .= ' AND status = %s';
 			$args[] = $status;
 		} elseif ( 'indexed' === $status ) {
@@ -828,7 +1098,7 @@ final class SGIA_Queue {
 	public static function clear( $status = '' ) {
 		global $wpdb;
 		$t = self::table();
-		if ( in_array( $status, [ 'pending', 'sent', 'failed', 'skipped' ], true ) ) {
+		if ( in_array( $status, [ 'pending', 'sent', 'failed', 'skipped', 'held' ], true ) ) {
 			return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$t} WHERE status = %s", $status ) ); // phpcs:ignore
 		}
 		return (int) $wpdb->query( "DELETE FROM {$t}" ); // phpcs:ignore
