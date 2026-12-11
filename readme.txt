@@ -4,7 +4,7 @@ Tags: google, indexing api, seo, search console, index
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 2.4.1
+Stable tag: 2.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -40,6 +40,10 @@ License URI: https://www.gnu.org/licenses/gpl-2.0.html
 define( 'SGIA_KEY_FILE', '/path/outside/public_html/key.json' );
 
 == Changelog ==
+
+= 2.4.2 =
+* رفع کندی: نوع‌بندی آدرس‌های دسته به‌صورت گروهی (هزاران آدرس در ثانیه) انجام می‌شود؛ در 2.4.0 و 2.4.1 روی صف‌های بزرگ هر اجرا فقط چند ده آدرس نوع‌بندی می‌شد و ارسال تا پایان آن متوقف می‌ماند
+* آدرس‌های در صف زودتر از ارسال‌شده‌ها نوع‌بندی می‌شوند
 
 = 2.4.1 =
 * دسته‌ها به ترتیب تعداد کالا ارسال می‌شوند (پرکالاترین اول)؛ کالاها هم به ترتیب دسته‌شان، و در هر دسته پرفروش‌ترها جلوتر

@@ -493,6 +493,82 @@ final class SGIA_Queue {
 		) );
 	}
 
+	/**
+	 * Bulk classification of «/product-category/…/slug/» rows: one term lookup for
+	 * thousands of rows instead of url_to_postid() per row (which takes ~0.1 s on
+	 * a site with tens of thousands of categories).
+	 *
+	 * @return int rows classified
+	 */
+	public static function classify_terms_fast( $limit = 4000 ) {
+		global $wpdb;
+		$tax = get_taxonomy( 'product_cat' );
+		if ( ! $tax || empty( $tax->rewrite['slug'] ) ) {
+			return 0;
+		}
+		$t    = self::table();
+		$base = '/' . trim( $tax->rewrite['slug'], '/' ) . '/';
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, status FROM {$t} WHERE enriched = 0 AND url LIKE %s ORDER BY (status = 'pending') DESC, id ASC LIMIT %d", '%' . $wpdb->esc_like( $base ) . '%', $limit ) ); // phpcs:ignore
+		if ( ! $rows ) {
+			return 0;
+		}
+
+		$slug_of = [];
+		foreach ( $rows as $r ) {
+			$path = rawurldecode( (string) wp_parse_url( $r->url, PHP_URL_PATH ) );
+			$pos  = strpos( $path, $base );
+			$rest = false === $pos ? '' : trim( substr( $path, $pos + strlen( $base ) ), '/' );
+			$segs = '' === $rest ? [] : explode( '/', $rest );
+			$slug_of[ (int) $r->id ] = $segs ? sanitize_title( end( $segs ) ) : '';
+		}
+		$slugs = array_values( array_unique( array_filter( $slug_of ) ) );
+		$term  = [];
+		foreach ( array_chunk( $slugs, 500 ) as $chunk ) {
+			$in = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
+			foreach ( (array) $wpdb->get_results( $wpdb->prepare( "SELECT t.term_id, t.slug FROM {$wpdb->terms} t JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id AND tt.taxonomy = 'product_cat' WHERE t.slug IN ({$in})", $chunk ) ) as $x ) { // phpcs:ignore
+				$term[ $x->slug ] = (int) $x->term_id;
+			}
+		}
+
+		$found = [];
+		$other = [];
+		foreach ( $slug_of as $id => $slug ) {
+			if ( $slug && isset( $term[ $slug ] ) ) {
+				$found[ $id ] = $term[ $slug ];
+			} else {
+				$other[] = $id; // deleted / unknown category: the pre-check will see the 404
+			}
+		}
+		foreach ( array_chunk( $found, 500, true ) as $chunk ) {
+			$case = '';
+			$args = [];
+			foreach ( $chunk as $id => $tid ) {
+				$case  .= ' WHEN %d THEN %d';
+				$args[] = $id;
+				$args[] = $tid;
+			}
+			$in   = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			$args = array_merge( $args, array_keys( $chunk ) );
+			$wpdb->query( $wpdb->prepare( "UPDATE {$t} SET enriched = 1, post_id = 0, kind = 'tax:product_cat', term_id = CASE id{$case} END WHERE id IN ({$in})", $args ) ); // phpcs:ignore
+		}
+		foreach ( array_chunk( $other, 500 ) as $chunk ) {
+			$in = implode( ',', array_map( 'intval', $chunk ) );
+			$wpdb->query( "UPDATE {$t} SET enriched = 1, post_id = 0, kind = 'other', term_id = 0, priority = GREATEST(priority, " . self::P_OTHER . ") WHERE id IN ({$in})" ); // phpcs:ignore
+		}
+
+		// Pagination / filter URLs never go out.
+		foreach ( $rows as $r ) {
+			if ( 'pending' === $r->status ) {
+				$why = SGIA_API::excluded_reason( $r->url );
+				if ( $why ) {
+					$wpdb->update( $t, [ 'status' => 'skipped', 'last_error' => $why ], [ 'id' => $r->id ] );
+				}
+			}
+		}
+		self::rank_terms();
+		return count( $rows );
+	}
+
 	/** Base priority for a kind (products are handled separately). */
 	public static function kind_priority( $kind ) {
 		if ( 0 === strpos( $kind, 'tax:' ) ) {
@@ -514,7 +590,10 @@ final class SGIA_Queue {
 		$s     = SGIA_API::settings();
 		$woo   = self::woo_active();
 		$start = microtime( true );
-		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, status, priority FROM {$t} WHERE enriched = 0 ORDER BY id ASC LIMIT %d", $limit ) ); // phpcs:ignore
+		// Category URLs in bulk first (thousands per second); the slow per-URL path handles the rest.
+		self::classify_terms_fast( 4000 );
+		// Pending rows first: they block sending until classified.
+		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, url, status, priority FROM {$t} WHERE enriched = 0 ORDER BY (status = 'pending') DESC, id ASC LIMIT %d", $limit ) ); // phpcs:ignore
 		$done  = 0;
 		$gate  = self::gate_ready();
 
