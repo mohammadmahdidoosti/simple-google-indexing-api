@@ -13,7 +13,7 @@ final class SGIA_Queue {
 	const TABLE        = 'sgia_queue';
 	// '2' was used by both the gscii-integration branch (source column) and this
 	// version's columns; '3' guarantees dbDelta runs and adds whatever is missing.
-	const DB_VERSION   = '4';
+	const DB_VERSION   = '5';
 	const OPT_DB       = 'sgia_queue_db';
 	const OPT_SETTINGS = 'sgia_queue_settings';
 	const OPT_DAY      = 'sgia_queue_day';
@@ -33,7 +33,7 @@ final class SGIA_Queue {
 	const P_TOP          = 2000000000; // imported with «جلوی صف»
 	const P_CONTENT      = 1500000000; // posts, pages, service pages … (anything but products)
 	const P_TERM_CHANGED = 1300000000; // category whose text or link just changed
-	const P_TERM         = 1200000000; // other category / taxonomy pages
+	const P_TERM         = 1200000000; // other category pages: + number of products, so full categories go first
 	const P_OTHER        = 1000000000; // home page and unknown URLs
 
 	public static function init() {
@@ -155,6 +155,10 @@ final class SGIA_Queue {
 			$wpdb->query( "UPDATE {$t} SET enriched = 0 WHERE post_id = 0" ); // phpcs:ignore
 			// Non-product pending rows jump ahead of products.
 			$wpdb->query( "UPDATE {$t} SET priority = " . self::P_CONTENT . " WHERE status = 'pending' AND post_id > 0 AND kind <> '' AND kind <> 'product'" ); // phpcs:ignore
+		}
+
+		if ( $from && version_compare( $from, '5', '<' ) ) {
+			self::rank_terms();
 		}
 
 		update_option( self::OPT_DB, self::DB_VERSION, false );
@@ -448,6 +452,47 @@ final class SGIA_Queue {
 		return null;
 	}
 
+	/** Products in a category, children included (WooCommerce's own count when it has one). */
+	public static function term_products( $term_id ) {
+		$n = get_term_meta( (int) $term_id, 'product_count_product_cat', true );
+		if ( '' !== $n && null !== $n && false !== $n ) {
+			return (int) $n;
+		}
+		$t = get_term( (int) $term_id );
+		return ( $t && ! is_wp_error( $t ) ) ? (int) $t->count : 0;
+	}
+
+	/** Category priority: fuller categories first (changed ones stay above all of them). */
+	public static function term_priority( $term_id ) {
+		return self::P_TERM + min( 99999999, self::term_products( $term_id ) );
+	}
+
+	/**
+	 * Product priority: products of the fullest category first, grouped by category;
+	 * inside a category the best-selling first. Always below every category.
+	 */
+	public static function product_priority( $post_id ) {
+		$best = 0;
+		foreach ( (array) wp_get_post_terms( (int) $post_id, 'product_cat', [ 'fields' => 'ids' ] ) as $tid ) {
+			$best = max( $best, self::term_products( $tid ) );
+		}
+		return min( 999999, $best ) * 1000 + min( 999, (int) get_post_meta( (int) $post_id, 'total_sales', true ) );
+	}
+
+	/** Re-rank pending categories by product count (one query). */
+	public static function rank_terms() {
+		global $wpdb;
+		$t = self::table();
+		return (int) $wpdb->query( $wpdb->prepare( // phpcs:ignore
+			"UPDATE {$t} q
+			 JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = q.term_id AND tt.taxonomy = 'product_cat'
+			 LEFT JOIN {$wpdb->termmeta} m ON m.term_id = q.term_id AND m.meta_key = 'product_count_product_cat'
+			 SET q.priority = %d + LEAST(99999999, COALESCE(CAST(m.meta_value AS UNSIGNED), tt.count))
+			 WHERE q.status = 'pending' AND q.kind = 'tax:product_cat' AND q.priority < %d",
+			self::P_TERM, self::P_TERM_CHANGED
+		) );
+	}
+
 	/** Base priority for a kind (products are handled separately). */
 	public static function kind_priority( $kind ) {
 		if ( 0 === strpos( $kind, 'tax:' ) ) {
@@ -490,11 +535,7 @@ final class SGIA_Queue {
 				$data = [ 'status' => 'skipped', 'last_error' => $why ];
 				SGIA_Stats::bump( 'skipped' );
 			} elseif ( 'product' === $kind ) {
-				$priority = 0;
-				if ( $woo && $s['woo_priority'] ) {
-					$new      = ( time() - (int) get_post_time( 'U', true, $post_id ) ) < 30 * DAY_IN_SECONDS;
-					$priority = ( $new ? 1000000 : 0 ) + min( 999999, (int) get_post_meta( $post_id, 'total_sales', true ) );
-				}
+				$priority = $s['woo_priority'] ? self::product_priority( $post_id ) : 0;
 				$data['priority'] = max( $priority, (int) $r->priority >= self::P_TOP ? (int) $r->priority : 0 );
 				if ( $woo && $s['woo_skip_oos'] && 'outofstock' === get_post_meta( $post_id, '_stock_status', true ) ) {
 					$data['status']     = 'skipped';
@@ -504,6 +545,8 @@ final class SGIA_Queue {
 					$data['status']     = 'held';
 					$data['last_error'] = self::held_reason();
 				}
+			} elseif ( 'tax:product_cat' === $kind && $term_id ) {
+				$data['priority'] = max( (int) $r->priority, self::term_priority( $term_id ) );
 			} else {
 				$data['priority'] = max( (int) $r->priority, self::kind_priority( $kind ) );
 			}
@@ -741,7 +784,7 @@ final class SGIA_Queue {
 		$local  = false;
 		$note   = '';
 
-		self::enrich( 300, 3 );
+		self::enrich( 800, 6 );
 
 		$allowed = min( $s['cap'] - self::sent_today(), SGIA_API::quota()['remaining'] );
 		if ( ! $manual && ! $s['active'] ) {
