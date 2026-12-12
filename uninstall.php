@@ -49,3 +49,4 @@ delete_transient( 'sgia_queue_lock' );
 
 global $wpdb;
 $wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'sgia_queue' ); // phpcs:ignore
+$wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'sgia_counters' ); // phpcs:ignore

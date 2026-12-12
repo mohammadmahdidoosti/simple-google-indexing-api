@@ -4,7 +4,7 @@ Tags: google, indexing api, seo, search console, index
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 2.4.2
+Stable tag: 2.4.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -40,6 +40,11 @@ License URI: https://www.gnu.org/licenses/gpl-2.0.html
 define( 'SGIA_KEY_FILE', '/path/outside/public_html/key.json' );
 
 == Changelog ==
+
+= 2.4.3 =
+* شمارش سهمیه روزانه در پایگاه‌داده به‌صورت اتمی انجام می‌شود؛ ارسال‌های هم‌زمان دیگر کمتر از واقع شمرده نمی‌شوند (پیش از این ممکن بود افزونه بیش از سهمیه بفرستد و گوگل خطای ۴۲۹ بدهد)
+* با خطای ۴۲۹ گوگل، شمارنده سهمیه امروز پر نشان داده می‌شود
+* ستون «اولویت» در جدول صف: محتوا، دسته تغییرکرده، دسته با تعداد کالا، کالا
 
 = 2.4.2 =
 * رفع کندی: نوع‌بندی آدرس‌های دسته به‌صورت گروهی (هزاران آدرس در ثانیه) انجام می‌شود؛ در 2.4.0 و 2.4.1 روی صف‌های بزرگ هر اجرا فقط چند ده آدرس نوع‌بندی می‌شد و ارسال تا پایان آن متوقف می‌ماند

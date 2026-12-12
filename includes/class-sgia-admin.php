@@ -494,6 +494,33 @@ final class SGIA_Admin {
 		return $mysql ? strtotime( $mysql . ' UTC' ) : 0;
 	}
 
+	/** Human label for a queue row's priority tier (and the product count it was ranked by). */
+	private static function priority_label( $r ) {
+		$p = (int) $r->priority;
+		if ( ! (int) $r->enriched ) {
+			return 'در حال دسته‌بندی';
+		}
+		if ( $p >= SGIA_Queue::P_TOP ) {
+			return 'جلوی صف';
+		}
+		if ( $p >= SGIA_Queue::P_CONTENT ) {
+			return 'محتوا';
+		}
+		if ( $p >= SGIA_Queue::P_TERM_CHANGED ) {
+			return 'دسته تغییرکرده';
+		}
+		if ( $p >= SGIA_Queue::P_TERM ) {
+			return 'دسته · ' . self::fa( number_format( $p - SGIA_Queue::P_TERM ) ) . ' کالا';
+		}
+		if ( $p >= SGIA_Queue::P_OTHER ) {
+			return 'سایر';
+		}
+		if ( 'product' === $r->kind ) {
+			return 'کالا · دسته ' . self::fa( number_format( (int) floor( $p / 1000 ) ) ) . ' کالایی';
+		}
+		return '—';
+	}
+
 	/** Product filter settings + indexed-after-send by page type. */
 	private static function gate_card( $c ) {
 		$g    = SGIA_API::settings();
@@ -807,7 +834,7 @@ final class SGIA_Admin {
 			<?php else : ?>
 				<div class="sgia-table-wrap">
 					<table class="sgia-table">
-						<thead><tr><th>وضعیت</th><th>آدرس</th><th>ایندکس</th><th>زمان</th><th>پیام</th><th><span class="screen-reader-text">عملیات</span></th></tr></thead>
+						<thead><tr><th>وضعیت</th><th>آدرس</th><th>اولویت</th><th>ایندکس</th><th>زمان</th><th>پیام</th><th><span class="screen-reader-text">عملیات</span></th></tr></thead>
 						<tbody>
 						<?php
 						$labels = [ 'pending' => [ 'در صف', 'muted' ], 'held' => [ 'نگه‌داشته', 'muted' ], 'sent' => [ 'ارسال شد', 'ok' ], 'failed' => [ 'ناموفق', 'fail' ], 'skipped' => [ 'ردشده', 'warn' ] ];
@@ -818,6 +845,7 @@ final class SGIA_Admin {
 							<tr data-row="<?php echo (int) $r->id; ?>">
 								<td><span class="sgia-badge sgia-badge--<?php echo esc_attr( $lb[1] ); ?>"><?php echo esc_html( $lb[0] ); ?><?php echo $r->last_code ? ' · ' . (int) $r->last_code : ''; ?></span></td>
 								<td class="sgia-table__url" dir="ltr"><a href="<?php echo esc_url( $r->url ); ?>" target="_blank" rel="noopener"><?php echo esc_html( self::display_url( $r->url ) ); ?></a><?php if ( 'gscii' === $r->source ) : ?> <span class="sgia-badge sgia-badge--muted sgia-badge--xs" dir="rtl" title="افزوده‌شده از افزونه‌ی ایندکس گوگل">ایندکس گوگل</span><?php endif; ?></td>
+								<td class="sgia-table__prio"><?php echo esc_html( self::priority_label( $r ) ); ?></td>
 								<td class="sgia-table__idx">
 									<?php if ( 'indexed' === $r->index_state ) : ?>
 										<span class="sgia-badge sgia-badge--ok" title="<?php echo esc_attr( $r->coverage . ' — ' . wp_date( 'Y-m-d H:i', self::gmt_ts( $r->checked_at ) ) ); ?>">ایندکس شده</span>

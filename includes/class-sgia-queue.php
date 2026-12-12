@@ -13,7 +13,7 @@ final class SGIA_Queue {
 	const TABLE        = 'sgia_queue';
 	// '2' was used by both the gscii-integration branch (source column) and this
 	// version's columns; '3' guarantees dbDelta runs and adds whatever is missing.
-	const DB_VERSION   = '5';
+	const DB_VERSION   = '6';
 	const OPT_DB       = 'sgia_queue_db';
 	const OPT_SETTINGS = 'sgia_queue_settings';
 	const OPT_DAY      = 'sgia_queue_day';
@@ -145,6 +145,14 @@ final class SGIA_Queue {
 			KEY pick (status, enriched, priority),
 			KEY recheck_at (recheck_at),
 			KEY kind (kind)
+		) {$charset};" );
+
+		// Atomic counters (e.g. today's Indexing API quota). Parallel sends from several
+		// requests used to overwrite each other's read-modify-write of an option.
+		dbDelta( "CREATE TABLE {$wpdb->prefix}sgia_counters (
+			k varchar(64) NOT NULL,
+			n int(11) unsigned NOT NULL DEFAULT 0,
+			PRIMARY KEY  (k)
 		) {$charset};" );
 
 		$from = (string) get_option( self::OPT_DB );

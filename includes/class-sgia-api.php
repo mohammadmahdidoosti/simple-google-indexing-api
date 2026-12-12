@@ -654,10 +654,52 @@ final class SGIA_API {
 		return $dt->format( 'Y-m-d' );
 	}
 
+	/* Atomic counters: one row per key, incremented in SQL (safe with parallel requests). */
+
+	private static function counters_ok() {
+		global $wpdb;
+		static $ok = null;
+		if ( null === $ok ) {
+			$ok = (bool) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $wpdb->prefix . 'sgia_counters' ) ) );
+		}
+		return $ok;
+	}
+
+	public static function counter_add( $key, $n = 1 ) {
+		global $wpdb;
+		if ( ! self::counters_ok() ) {
+			return false;
+		}
+		return false !== $wpdb->query( $wpdb->prepare( "INSERT INTO {$wpdb->prefix}sgia_counters (k, n) VALUES (%s, %d) ON DUPLICATE KEY UPDATE n = n + VALUES(n)", $key, $n ) ); // phpcs:ignore
+	}
+
+	public static function counter_set( $key, $n ) {
+		global $wpdb;
+		if ( self::counters_ok() ) {
+			$wpdb->query( $wpdb->prepare( "INSERT INTO {$wpdb->prefix}sgia_counters (k, n) VALUES (%s, %d) ON DUPLICATE KEY UPDATE n = GREATEST(n, VALUES(n))", $key, $n ) ); // phpcs:ignore
+		}
+	}
+
+	public static function counter_get( $key ) {
+		global $wpdb;
+		return self::counters_ok() ? (int) $wpdb->get_var( $wpdb->prepare( "SELECT n FROM {$wpdb->prefix}sgia_counters WHERE k = %s", $key ) ) : 0; // phpcs:ignore
+	}
+
+	private static function quota_key( $day = null ) {
+		return 'quota:' . ( $day ? $day : self::pacific_day() );
+	}
+
+	/** Google said today's quota is used up: trust Google over our count. */
+	public static function quota_exhausted() {
+		self::counter_set( self::quota_key(), self::settings()['daily_limit'] );
+		update_option( self::OPT_QUOTA, [ 'day' => self::pacific_day(), 'count' => self::settings()['daily_limit'] ], false );
+	}
+
 	public static function quota() {
 		$q     = get_option( self::OPT_QUOTA, [] );
 		$day   = self::pacific_day();
 		$used  = ( is_array( $q ) && isset( $q['day'] ) && $q['day'] === $day ) ? (int) $q['count'] : 0;
+		$used  = max( $used, self::counter_get( self::quota_key( $day ) ) );
 		$limit = self::settings()['daily_limit'];
 		$next  = new DateTime( 'tomorrow', new DateTimeZone( 'America/Los_Angeles' ) );
 
@@ -671,6 +713,7 @@ final class SGIA_API {
 	}
 
 	private static function bump_quota() {
+		self::counter_add( self::quota_key() );
 		$day = self::pacific_day();
 		$q   = get_option( self::OPT_QUOTA, [] );
 		if ( ! is_array( $q ) || ! isset( $q['day'] ) || $q['day'] !== $day ) {
@@ -686,6 +729,9 @@ final class SGIA_API {
 
 	private static function record( $url, $type, $res, $source, $post_id ) {
 		$ok    = self::is_ok( $res );
+		if ( ! is_wp_error( $res ) && 429 === (int) $res['code'] ) {
+			self::quota_exhausted();
+		}
 		$entry = [
 			'time'   => time(),
 			'url'    => $url,
